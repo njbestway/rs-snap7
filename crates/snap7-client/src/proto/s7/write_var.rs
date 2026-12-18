@@ -112,7 +112,9 @@ impl WriteVarRequest {
         Ok(WriteVarRequest { items })
     }
 
-    pub fn encode(&self, buf: &mut BytesMut) {
+    /// 参数段：功能码 + 项数 + 地址项。S7 规范要求与数据段分离，
+    /// 真机（S7-1200）对数据项混入参数段的报文回 0x81/0x04 拒绝。
+    pub fn encode_params(&self, buf: &mut BytesMut) {
         buf.put_u8(FUNC_WRITE_VAR);
         buf.put_u8(self.items.len() as u8);
         // address items first
@@ -133,10 +135,18 @@ impl WriteVarRequest {
             buf.put_u8(((addr_bits >> 8) & 0xFF) as u8);
             buf.put_u8((addr_bits & 0xFF) as u8);
         }
-        // then data items
+    }
+
+    /// 数据段：数据项。transport size 位用 0x03、字节 oriented 用 0x04，
+    /// 长度按位计；与地址项的 transport（0x02 等）不同。
+    pub fn encode_data(&self, buf: &mut BytesMut) {
         for item in &self.items {
             buf.put_u8(0x00); // reserved
-            buf.put_u8(item.address.transport as u8);
+            let transport = match item.address.transport {
+                TransportSize::Bit => 0x03,
+                _ => 0x04,
+            };
+            buf.put_u8(transport);
             let bit_len = (item.data.len() * 8) as u16;
             buf.put_u16(bit_len);
             buf.put_slice(&item.data);
@@ -144,6 +154,12 @@ impl WriteVarRequest {
                 buf.put_u8(0x00); // pad to even boundary
             }
         }
+    }
+
+    /// 拼接布局（参数+数据），仅保留供调试与旧测试使用；发送必须用 encode_params/encode_data。
+    pub fn encode(&self, buf: &mut BytesMut) {
+        self.encode_params(buf);
+        self.encode_data(buf);
     }
 }
 
@@ -209,9 +225,9 @@ mod tests {
         assert_eq!(buf[0], FUNC_WRITE_VAR);
         assert_eq!(buf[1], 1);
         // after 12-byte address item: data header at offset 14
-        // reserved=0x00, transport=Byte(0x02), bit_len=16 (0x0010), data=0xDE 0xAD
+        // reserved=0x00, transport=0x04 (byte-oriented write data), bit_len=16 (0x0010), data=0xDE 0xAD
         assert_eq!(buf[14], 0x00); // reserved
-        assert_eq!(buf[15], TransportSize::Byte as u8);
+        assert_eq!(buf[15], 0x04);
         assert_eq!(buf[16], 0x00);
         assert_eq!(buf[17], 0x10); // 16 bits
         assert_eq!(buf[18], 0xDE);

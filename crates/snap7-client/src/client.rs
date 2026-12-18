@@ -512,12 +512,14 @@ impl<T: AsyncRead + AsyncWrite + Unpin + Send> S7Client<T> {
                     .collect(),
             };
             let mut param_buf = BytesMut::new();
-            req.encode(&mut param_buf);
+            req.encode_params(&mut param_buf);
+            let mut data_buf = BytesMut::new();
+            req.encode_data(&mut data_buf);
 
             Self::send_s7(
                 &mut inner,
                 param_buf.freeze(),
-                Bytes::new(),
+                data_buf.freeze(),
                 pdu_ref,
                 PduType::Job,
             )
@@ -562,12 +564,14 @@ impl<T: AsyncRead + AsyncWrite + Unpin + Send> S7Client<T> {
             }],
         };
         let mut param_buf = BytesMut::new();
-        req.encode(&mut param_buf);
+        req.encode_params(&mut param_buf);
+        let mut data_buf = BytesMut::new();
+        req.encode_data(&mut data_buf);
 
         Self::send_s7(
             &mut inner,
             param_buf.freeze(),
-            Bytes::new(),
+            data_buf.freeze(),
             pdu_ref,
             PduType::Job,
         )
@@ -617,12 +621,14 @@ impl<T: AsyncRead + AsyncWrite + Unpin + Send> S7Client<T> {
             }],
         };
         let mut param_buf = BytesMut::new();
-        req.encode(&mut param_buf);
+        req.encode_params(&mut param_buf);
+        let mut data_buf = BytesMut::new();
+        req.encode_data(&mut data_buf);
 
         Self::send_s7(
             &mut inner,
             param_buf.freeze(),
-            Bytes::new(),
+            data_buf.freeze(),
             pdu_ref,
             PduType::Job,
         )
@@ -834,18 +840,15 @@ impl<T: AsyncRead + AsyncWrite + Unpin + Send> S7Client<T> {
             PduType::UserData,
         )
         .await?;
-        let (header, mut body) = Self::recv_s7(&mut inner).await?;
-        // The clock response layout varies by PLC firmware:
-        //   - Standard: param_len=8 (echo), data_len=12 (4-byte envelope + 8-byte datetime)
-        //   - Variant A: param_len=12 (echo+envelope), data_len=8 (datetime only)
-        //   - Variant B: param_len=20 (echo+envelope+datetime), data_len=0
-        // Strategy: take the last 8 bytes of the combined param+data region.
-        let total = header.param_len as usize + header.data_len as usize;
-        if body.remaining() < total || total < 8 {
+        let (header, body) = Self::recv_s7(&mut inner).await?;
+        // 按 param/data 分段解析：先校验 PLC 返回码，再定位 8 字节 BCD 时间。
+        // 部分固件（如 S7-1200 G2 V4.1.2）会拒绝读时钟，此时必须返回 Err 而非伪造值。
+        let plen = header.param_len as usize;
+        let dlen = header.data_len as usize;
+        if body.remaining() < plen + dlen {
             return Err(Error::UnexpectedResponse);
         }
-        body.advance(total - 8);
-        Ok(PlcDateTime::decode(&mut body)?)
+        parse_clock_region(&body[..plen], &body[plen..plen + dlen])
     }
 
     /// Set the PLC clock (UserData function group 0x47 = clock, subfunction 0x02 = write).
@@ -1179,50 +1182,7 @@ impl<T: AsyncRead + AsyncWrite + Unpin + Send> S7Client<T> {
     /// The order code is a 20-character ASCII string (e.g. `"6ES7 317-2EK14-0AB0"`).
     pub async fn get_order_code(&self) -> Result<crate::types::OrderCode> {
         let payload = self.read_szl_payload(0x0011, 0x0000).await?;
-        if payload.len() < 8 {
-            return Err(Error::UnexpectedResponse);
-        }
-
-        // SZL 0x0011 payload: [szl_id:2][szl_index:2][entry_len:2][entry_count:2][entries...]
-        // Each entry: [index:2][data: entry_len-2 bytes, null-padded]
-        // Entry 0x0001 = order code string; version bytes = last 3 bytes of entire payload.
-        let n = payload.len();
-        let (v1, v2, v3) = if n >= 3 {
-            (payload[n - 3], payload[n - 2], payload[n - 1])
-        } else {
-            (0, 0, 0)
-        };
-
-        let mut b = payload.clone();
-        let szl_id = b.get_u16();
-        let _szl_idx = b.get_u16();
-        let entry_len = b.get_u16() as usize;
-        let entry_count = b.get_u16() as usize;
-
-        if (szl_id == 0x0011 || szl_id == 0x001C) && entry_len >= 4 && entry_count > 0 {
-            for _ in 0..entry_count {
-                if b.remaining() < entry_len { break; }
-                let entry_idx = b.get_u16();
-                let string_len = entry_len - 2;
-                let raw = b.copy_to_bytes(string_len);
-                if entry_idx == 0x0001 {
-                    let null_end = raw.iter().position(|&x| x == 0).unwrap_or(string_len);
-                    let code = String::from_utf8_lossy(&raw[..null_end]).trim().to_string();
-                    if !code.is_empty() {
-                        return Ok(crate::types::OrderCode { code, v1, v2, v3 });
-                    }
-                }
-            }
-        }
-
-        // Fallback: scan for "6ES"/"6AV"/"6GK" pattern anywhere in payload.
-        let code = scan_ascii_fields(&payload, 10, 4).into_iter().find(|s| {
-            let su = s.to_uppercase();
-            (su.starts_with("6ES") || su.starts_with("6AV") || su.starts_with("6GK"))
-                && s.len() >= 10
-                && s.bytes().all(|c| c.is_ascii_graphic() || c == b' ')
-        }).unwrap_or_default();
-        Ok(crate::types::OrderCode { code, v1, v2, v3 })
+        parse_order_code_payload(&payload)
     }
 
     /// Read detailed CPU information (SZL ID 0x001C).
@@ -2432,6 +2392,155 @@ fn s7_error_description(ec: u8, ecd: u8) -> &'static str {
     }
 }
 
+/// 解析 SZL 0x0011 payload 为 OrderCode（纯函数，便于用实测报文做单测）。
+///
+/// payload 布局：[szl_id:2][szl_index:2][entry_len:2][entry_count:2][entries...]，
+/// 每条 entry：[index:2][data: entry_len-2 字节，null 填充]。
+/// 订货号取 entry 0x0001；固件版本优先取 entry 0x0007 中 ASCII 'V' 标记后的
+/// 3 字节（S7-1200 G2 实测：`... 00 00 56('V') 04 01 02` → V4.1.2），
+/// 无 'V' 标记时取该 entry 尾部 3 字节（S7-300/400 风格）；
+/// 无 entry 0x0007 时回退整个 payload 尾部 3 字节（旧布局兼容）。
+fn parse_order_code_payload(payload: &[u8]) -> Result<crate::types::OrderCode> {
+    if payload.len() < 8 {
+        return Err(Error::UnexpectedResponse);
+    }
+    let mut b = Bytes::copy_from_slice(payload);
+    let szl_id = b.get_u16();
+    let _szl_idx = b.get_u16();
+    let entry_len = b.get_u16() as usize;
+    let entry_count = b.get_u16() as usize;
+
+    let mut code = String::new();
+    let mut fw_entry: Option<Bytes> = None;
+    if (szl_id == 0x0011 || szl_id == 0x001C) && entry_len >= 4 && entry_count > 0 {
+        for _ in 0..entry_count {
+            if b.remaining() < entry_len {
+                break;
+            }
+            let entry_idx = b.get_u16();
+            let raw = b.copy_to_bytes(entry_len - 2);
+            match entry_idx {
+                0x0001 if code.is_empty() => {
+                    let null_end = raw.iter().position(|&x| x == 0).unwrap_or(raw.len());
+                    let s = String::from_utf8_lossy(&raw[..null_end]).trim().to_string();
+                    if !s.is_empty() {
+                        code = s;
+                    }
+                }
+                0x0007 if fw_entry.is_none() => fw_entry = Some(raw),
+                _ => {}
+            }
+        }
+    }
+
+    let (v1, v2, v3) = match &fw_entry {
+        Some(raw) => {
+            if let Some(pos) = raw.iter().position(|&x| x == b'V') {
+                if raw.len() >= pos + 4 {
+                    (raw[pos + 1], raw[pos + 2], raw[pos + 3])
+                } else if raw.len() >= 3 {
+                    let n = raw.len();
+                    (raw[n - 3], raw[n - 2], raw[n - 1])
+                } else {
+                    (0, 0, 0)
+                }
+            } else if raw.len() >= 3 {
+                let n = raw.len();
+                (raw[n - 3], raw[n - 2], raw[n - 1])
+            } else {
+                (0, 0, 0)
+            }
+        }
+        None => {
+            let n = payload.len();
+            (payload[n - 3], payload[n - 2], payload[n - 1])
+        }
+    };
+
+    if code.is_empty() {
+        // Fallback: scan for "6ES"/"6AV"/"6GK" pattern anywhere in payload.
+        code = scan_ascii_fields(payload, 10, 4)
+            .into_iter()
+            .find(|s| {
+                let su = s.to_uppercase();
+                (su.starts_with("6ES") || su.starts_with("6AV") || su.starts_with("6GK"))
+                    && s.len() >= 10
+                    && s.bytes().all(|c| c.is_ascii_graphic() || c == b' ')
+            })
+            .unwrap_or_default();
+    }
+    Ok(crate::types::OrderCode { code, v1, v2, v3 })
+}
+
+/// 解析读时钟 UserData 响应的 param/data 段（纯函数，便于用实测报文做单测）。
+///
+/// 先校验 PLC 返回码（拒绝时返回 PlcError，绝不伪造时间），再按四种固件布局
+/// 定位 8 字节 BCD 日期时间：
+///   - 标准：data = 4 字节 envelope(0xFF) + 8 字节时间
+///   - Variant A：param = 8 字节 echo + envelope，data = 8 字节时间
+///   - Variant B：param = 8 字节 echo + envelope + 8 字节时间
+///   - 拆分布局：param = 8 字节 echo + 时间前 4 字节，data = 时间后 4 字节
+///     （仅当年/月/日/时均为合法 BCD 且在范围内时接受，避免误吞拒绝响应）
+///
+/// 解码后逐字段校验合法性，非法窗口一律 UnexpectedResponse。
+fn parse_clock_region(param: &[u8], data: &[u8]) -> Result<PlcDateTime> {
+    let envelope_in_param = param.len() >= 12 && param[8] == 0xFF;
+    // 拆分布局识别：param 尾 4 字节为年/月/日/时 BCD（而非错误码），
+    // 要求四字节均为合法 BCD 且月/日/时在范围内，避免把拒绝响应误判为时间。
+    let split_layout = param.len() == 12
+        && data.len() == 4
+        && [param[8], param[9], param[10], param[11]]
+            .iter()
+            .all(|&x| (x >> 4) <= 9 && (x & 0x0F) <= 9)
+        && (1..=12).contains(&(((param[9] >> 4) * 10) + (param[9] & 0x0F)))
+        && (1..=31).contains(&(((param[10] >> 4) * 10) + (param[10] & 0x0F)))
+        && (((param[11] >> 4) * 10) + (param[11] & 0x0F)) <= 23;
+    // 拒绝响应：param 尾部携带 error class/code（实测 S7-1200 G2：0x8104）。
+    if !split_layout && param.len() >= 12 && !envelope_in_param && (param[10] != 0 || param[11] != 0) {
+        let code = ((param[10] as u32) << 8) | param[11] as u32;
+        return Err(Error::PlcError {
+            code,
+            message: format!("clock read rejected: ErrNo=0x{code:04X}"),
+        });
+    }
+    // data envelope 存在但 return_code != 0xFF → PLC 拒绝请求。
+    if !split_layout && !envelope_in_param && data.len() >= 4 && data[0] != 0xFF {
+        return Err(Error::PlcError {
+            code: data[0] as u32,
+            message: format!("clock read failed: return_code=0x{:02X}", data[0]),
+        });
+    }
+    let window: Vec<u8> = if data.len() >= 12 && data[0] == 0xFF {
+        data[4..12].to_vec()
+    } else if envelope_in_param && data.len() >= 8 {
+        data[..8].to_vec()
+    } else if envelope_in_param && param.len() >= 20 {
+        param[12..20].to_vec()
+    } else if split_layout {
+        let mut w = param[8..12].to_vec();
+        w.extend_from_slice(data);
+        w
+    } else {
+        return Err(Error::UnexpectedResponse);
+    };
+    // 非 BCD 半字节直接拒绝，避免垃圾窗口解出看似合法的数值。
+    if window[..7].iter().any(|&x| (x >> 4) > 9 || (x & 0x0F) > 9) || (window[7] >> 4) > 9 {
+        return Err(Error::UnexpectedResponse);
+    }
+    let mut buf = Bytes::from(window);
+    let dt = PlcDateTime::decode(&mut buf)?;
+    if !(1..=12).contains(&dt.month)
+        || !(1..=31).contains(&dt.day)
+        || dt.hour > 23
+        || dt.minute > 59
+        || dt.second > 59
+        || !(1..=7).contains(&dt.weekday)
+    {
+        return Err(Error::UnexpectedResponse);
+    }
+    Ok(dt)
+}
+
 fn check_plc_error(header: &S7Header, context: &str) -> Result<()> {
     if let (Some(ec), Some(ecd)) = (header.error_class, header.error_code) {
         if ec != 0 || ecd != 0 {
@@ -2498,6 +2607,177 @@ mod tests {
         tpkt::TpktFrame,
     };
     use tokio::io::{duplex, AsyncReadExt, AsyncWriteExt};
+
+    fn hex_bytes(s: &str) -> Vec<u8> {
+        s.split_whitespace()
+            .map(|t| u8::from_str_radix(t, 16).unwrap())
+            .collect()
+    }
+
+    fn szl_entry(idx: u16, data: &[u8], entry_len: usize) -> Vec<u8> {
+        let mut e = idx.to_be_bytes().to_vec();
+        let mut d = data.to_vec();
+        d.resize(entry_len - 2, 0);
+        e.extend(d);
+        e
+    }
+
+    fn sample_dt() -> PlcDateTime {
+        PlcDateTime {
+            year: 2026,
+            month: 12,
+            day: 17,
+            hour: 10,
+            minute: 20,
+            second: 30,
+            millisecond: 123,
+            weekday: 5,
+        }
+    }
+
+    fn dt_bytes(dt: &PlcDateTime) -> Vec<u8> {
+        let mut b = BytesMut::new();
+        dt.encode(&mut b);
+        b.to_vec()
+    }
+
+    // 真机实测向量：S7-1200 G2 CPU 1214C（6ES7 214-1HH50-0XB0，V4.1.2）
+    // SZL 0x0011 响应，entry_len=28、count=5（idx 1/6/7/0x80/0x81）。
+    // 旧实现取整个 payload 尾部 3 字节（落在 Boot Loader 条目全零尾）→ 0.0.0。
+    #[test]
+    fn order_code_real_s71200_g2_firmware_from_idx7() {
+        let mut payload = hex_bytes("00 11 00 00");
+        payload.extend(hex_bytes(
+            "00 1c 00 05 00 01 36 45 53 37 20 32 31 34 2d 31 48 48 35 30 2d 30 58 42 30 20 \
+             00 00 00 01 00 00 00 06 36 45 53 37 20 32 31 34 2d 31 48 48 35 30 2d 30 58 42 30 \
+             20 00 00 00 01 00 00 00 07 20 20 20 20 20 20 20 20 20 20 20 20 20 20 20 20 20 20 \
+             20 20 00 00 56 04 01 02 00 80 30 30 30 30 30 30 30 2d 30 30 30 30 30 2d 30 30 30 \
+             30 00 00 00 00 01 00 00 00 00 81 42 6f 6f 74 20 4c 6f 61 64 65 72 20 20 20 20 20 \
+             20 20 20 20 00 00 20 00 00 00",
+        ));
+        let oc = parse_order_code_payload(&payload).unwrap();
+        assert_eq!(oc.code, "6ES7 214-1HH50-0XB0");
+        assert_eq!((oc.v1, oc.v2, oc.v3), (4, 1, 2));
+    }
+
+    #[test]
+    fn order_code_legacy_payload_tail_fallback() {
+        // 无 entry 0x0007（旧布局）：版本回退整个 payload 尾部 3 字节。
+        let mut payload = hex_bytes("00 11 00 00 00 1c 00 02");
+        payload.extend(szl_entry(0x0001, b"6ES7 317-2EK14-0AB0 ", 28));
+        let mut e6 = vec![0u8; 23];
+        e6.extend([3, 2, 1]);
+        payload.extend(szl_entry(0x0006, &e6, 28));
+        let oc = parse_order_code_payload(&payload).unwrap();
+        assert_eq!(oc.code, "6ES7 317-2EK14-0AB0");
+        assert_eq!((oc.v1, oc.v2, oc.v3), (3, 2, 1));
+    }
+
+    #[test]
+    fn order_code_idx7_without_v_marker_uses_entry_tail() {
+        // S7-300/400 风格：entry 0x0007 无 'V' 标记，版本在条目尾部 3 字节。
+        let mut payload = hex_bytes("00 11 00 00 00 1c 00 02");
+        payload.extend(szl_entry(0x0001, b"6ES7 317-2EK14-0AB0 ", 28));
+        let mut e7 = vec![0u8; 23];
+        e7.extend([2, 5, 1]);
+        payload.extend(szl_entry(0x0007, &e7, 28));
+        let oc = parse_order_code_payload(&payload).unwrap();
+        assert_eq!((oc.v1, oc.v2, oc.v3), (2, 5, 1));
+    }
+
+    // 真机实测向量：S7-1200 G2 V4.1.2 拒绝读时钟。
+    // param 尾部 0x8104 错误码，data envelope return_code=0x0A，无时间载荷。
+    // 旧实现盲取 param+data 尾部 8 字节 → year=2000/month=0/day=81 等非法值。
+    #[test]
+    fn clock_rejected_real_capture_returns_plc_error() {
+        let param = hex_bytes("00 01 12 08 12 87 01 00 00 00 81 04");
+        let data = hex_bytes("0a 00 00 00");
+        match parse_clock_region(&param, &data) {
+            Err(Error::PlcError { code, .. }) => assert_eq!(code, 0x8104),
+            other => panic!("expected PlcError(0x8104), got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn clock_data_envelope_error_returns_plc_error() {
+        // param 仅 8 字节 echo，data envelope return_code=0x0A → PlcError。
+        let param = hex_bytes("00 01 12 04 11 47 01 00");
+        let data = hex_bytes("0a 00 00 00");
+        match parse_clock_region(&param, &data) {
+            Err(Error::PlcError { code, .. }) => assert_eq!(code, 0x0A),
+            other => panic!("expected PlcError(0x0A), got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn clock_standard_layout_decodes() {
+        let dt = sample_dt();
+        let param = hex_bytes("00 01 12 04 11 47 01 00");
+        let mut data = hex_bytes("ff 09 00 08");
+        data.extend(dt_bytes(&dt));
+        assert_eq!(parse_clock_region(&param, &data).unwrap(), dt);
+    }
+
+    #[test]
+    fn clock_variant_a_envelope_in_param_decodes() {
+        let dt = sample_dt();
+        let mut param = hex_bytes("00 01 12 08 12 47 01 00");
+        param.extend(hex_bytes("ff 09 00 08"));
+        let data = dt_bytes(&dt);
+        assert_eq!(parse_clock_region(&param, &data).unwrap(), dt);
+    }
+
+    #[test]
+    fn clock_variant_b_datetime_in_param_decodes() {
+        let dt = sample_dt();
+        let mut param = hex_bytes("00 01 12 10 12 47 01 00");
+        param.extend(hex_bytes("ff 09 00 08"));
+        param.extend(dt_bytes(&dt));
+        assert_eq!(parse_clock_region(&param, &[]).unwrap(), dt);
+    }
+
+    #[test]
+    fn clock_invalid_fields_rejected() {
+        // month=0 的 BCD 窗口：解码成功但字段非法 → UnexpectedResponse。
+        let param = hex_bytes("00 01 12 04 11 47 01 00");
+        let mut data = hex_bytes("ff 09 00 08");
+        data.extend(hex_bytes("26 00 17 10 20 30 12 35"));
+        assert!(matches!(
+            parse_clock_region(&param, &data),
+            Err(Error::UnexpectedResponse)
+        ));
+    }
+
+    #[test]
+    fn clock_non_bcd_window_rejected() {
+        let param = hex_bytes("00 01 12 04 11 47 01 00");
+        let mut data = hex_bytes("ff 09 00 08");
+        data.extend(hex_bytes("a5 12 17 10 20 30 12 35"));
+        assert!(matches!(
+            parse_clock_region(&param, &data),
+            Err(Error::UnexpectedResponse)
+        ));
+    }
+
+    #[test]
+    fn clock_split_layout_decodes() {
+        // 拆分布局：param 尾 4 字节 + data 4 字节拼成 8 字节时间（年/月/日/时须为合法 BCD）。
+        let dt = sample_dt();
+        let b = dt_bytes(&dt);
+        let mut param = hex_bytes("00 01 12 08 12 87 01 00");
+        param.extend_from_slice(&b[..4]);
+        assert_eq!(parse_clock_region(&param, &b[4..]).unwrap(), dt);
+    }
+
+    #[test]
+    fn clock_unknown_layout_rejected() {
+        let param = hex_bytes("00 01 12 04 11 47 01 00");
+        let data = hex_bytes("26 12 17");
+        assert!(matches!(
+            parse_clock_region(&param, &data),
+            Err(Error::UnexpectedResponse)
+        ));
+    }
 
     async fn mock_plc_db_read(mut server_io: tokio::io::DuplexStream, response_data: Vec<u8>) {
         let mut buf = vec![0u8; 4096];
